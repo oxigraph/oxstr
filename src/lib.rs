@@ -20,7 +20,7 @@ use core::borrow::Borrow;
 use core::error::Error;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, transmute};
+use core::mem::ManuallyDrop;
 use core::ops::Deref;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering, fence};
@@ -33,16 +33,10 @@ use std::io;
 use std::process::abort;
 
 const MAX_REF_COUNTER: usize = isize::MAX as usize;
-const KIND_SHIFT: u32 = usize::BITS - 1;
-const OWNED_FLAG: usize = (OxStrKind::Owned as usize) << KIND_SHIFT;
-// The allocation has byte alignment, like a [u8] buffer.
-// We allocate enough for the atomic counter, its alignment and the capacity stored "hidden" in the alignment.
-const HEADER_SPACE: usize = size_of::<AtomicUsize>()
-    + if size_of::<usize>() >= align_of::<AtomicUsize>() {
-        size_of::<usize>()
-    } else {
-        align_of::<AtomicUsize>()
-    };
+const OWNED_FLAG: usize = 1 << (usize::BITS - 1);
+// The byte-aligned allocation stores the capacity across the bytes before and after the counter.
+// AtomicUsize's alignment equals its size, so the padding fits within the capacity bytes.
+const HEADER_SPACE: usize = size_of::<AtomicUsize>() + size_of::<usize>();
 
 /// Owned variant of [`OxStr`]: A compact string type for reference-counted owned data or static slices.
 ///
@@ -110,7 +104,7 @@ pub fn __oxformat(args: fmt::Arguments<'_>) -> OxString {
 ///
 /// Conversion from [`String`] only reallocates if the buffer is not large enough
 /// to store the reference counter and the capacity.
-/// Conversion to [`String`] reuses the buffer and does not allocate.
+/// Conversion to [`String`] reuses the buffer when it is uniquely owned.
 ///
 /// ```
 /// use oxstr::OxStr;
@@ -143,7 +137,7 @@ impl<'a> OxStr<'a> {
         Self {
             len: value.len(),
             // SAFETY: &str pointers are not null
-            data: unsafe { NonNull::new_unchecked(value.as_ptr().cast_mut().cast()) },
+            data: unsafe { NonNull::new_unchecked(value.as_ptr().cast_mut()) },
             _marker: PhantomData,
         }
     }
@@ -165,7 +159,7 @@ impl<'a> OxStr<'a> {
 
     /// Creates an owned `OxStr` by copying `value`.
     ///
-    /// Returns `None` if allocation fails or if the final length exceeds the internal
+    /// Returns an error if allocation fails or if the final length exceeds the internal
     /// representable size.
     /// ```
     /// use oxstr::OxStr;
@@ -210,28 +204,24 @@ impl<'a> OxStr<'a> {
         let values = values.as_ref();
         let len = values
             .iter()
-            .map(|s| s.len())
-            .try_fold(0usize, |a, v| a.checked_add(v))
+            .try_fold(0usize, |len, value| len.checked_add(value.len()))
             .ok_or(ReserveError::CapacityOverflow)?;
-        if len >> KIND_SHIFT != 0 {
-            return Err(ReserveError::CapacityOverflow); // The length is so long that it prevents using the "owned" flag, we fail to create the string
-        }
+        let capacity = len
+            .checked_add(HEADER_SPACE)
+            .ok_or(ReserveError::CapacityOverflow)?;
+        // Layout caps the size at isize::MAX, leaving the high bit free for OWNED_FLAG.
+        let layout = Layout::array::<u8>(capacity).map_err(|_| ReserveError::CapacityOverflow)?;
 
         // SAFETY: we carefully choose the layout. Then we can allocate, check that allocation works and write to the allocation
         unsafe {
-            let (layout, _) = Layout::array::<u8>(len)
-                .map_err(|_| ReserveError::CapacityOverflow)?
-                .extend(Layout::new::<[u8; HEADER_SPACE]>())
-                .map_err(|_| ReserveError::CapacityOverflow)?;
             let data = NonNull::new(alloc(layout)).ok_or(ReserveError::AllocError {
                 layout,
                 non_exhaustive: (),
             })?;
-            initialize_counter_and_capacity(data, len, layout.size());
-            let mut write_ptr = data;
+            initialize_counter_and_capacity(data, len, capacity);
+            let mut write_ptr = data.as_ptr();
             for value in values {
-                write_ptr
-                    .copy_from_nonoverlapping(NonNull::from(value.as_bytes()).cast(), value.len());
+                write_ptr.copy_from_nonoverlapping(value.as_ptr(), value.len());
                 write_ptr = write_ptr.add(value.len());
             }
             Ok(Self {
@@ -256,17 +246,15 @@ impl<'a> OxStr<'a> {
     /// ```
     #[inline]
     pub fn into_owned(self) -> OxStr<'static> {
-        match self.kind() {
-            OxStrKind::Owned => {
-                // SAFETY: we just checked it's owned, so we can extend the lifetime
-                let this = ManuallyDrop::new(self);
-                OxStr {
-                    len: this.len,
-                    data: this.data,
-                    _marker: PhantomData,
-                }
+        if self.is_owned() {
+            let this = ManuallyDrop::new(self);
+            OxStr {
+                len: this.len,
+                data: this.data,
+                _marker: PhantomData,
             }
-            OxStrKind::Borrowed => OxStr::new_owned(self.as_str()),
+        } else {
+            OxStr::new_owned(self.as_str())
         }
     }
 
@@ -286,18 +274,7 @@ impl<'a> OxStr<'a> {
     /// ```
     #[inline]
     pub fn to_owned(&self) -> OxStr<'static> {
-        match self.kind() {
-            OxStrKind::Borrowed => OxStr::new_owned(self.as_str()),
-            OxStrKind::Owned => {
-                let this = ManuallyDrop::new(self.clone());
-                // The cloned value is owned, so its lifetime can be extended.
-                OxStr {
-                    len: this.len,
-                    data: this.data,
-                    _marker: PhantomData,
-                }
-            }
-        }
+        self.clone().into_owned()
     }
 
     /// Returns the inner string as a slice.
@@ -335,7 +312,7 @@ impl<'a> OxStr<'a> {
     /// assert_eq!(owned.get_mut().as_deref(), Some("abc"));
     ///
     /// let shared = owned.clone();
-    /// assert_eq!(borrowed.get_mut(), None);
+    /// assert_eq!(owned.get_mut(), None);
     /// drop(shared);
     /// assert_eq!(owned.get_mut().as_deref(), Some("abc"));
     /// ```
@@ -343,12 +320,8 @@ impl<'a> OxStr<'a> {
     pub fn get_mut(&mut self) -> Option<&mut str> {
         // SAFETY: if this is an owned buffer and there is a single reference to it, and we have exclusive access via &mut,
         // we can mutate the buffer, there is no possible other access to it
-        unsafe {
-            self.is_owned_and_unique().then(|| {
-                fence(Ordering::Acquire); // We make sure concurrent reads happen before mutating the string
-                self.owned_str_mut()
-            })
-        }
+        self.is_owned_and_unique()
+            .then(|| unsafe { self.owned_str_mut() })
     }
 
     /// Ensures unique ownership and returns a mutable view of the string contents.
@@ -369,25 +342,27 @@ impl<'a> OxStr<'a> {
     #[inline]
     pub fn make_mut(&mut self) -> &mut str {
         if !self.is_owned_and_unique() {
-            let value = OxString::new_owned(self.as_str());
-            *self = value;
+            *self = Self::new_owned(self.as_str());
         }
-        fence(Ordering::Acquire); // We make sure concurrent reads happen before mutating the string
         // SAFETY: We made sure self is an owned string with a single reference
         unsafe { self.owned_str_mut() }
     }
 
     #[inline]
-    const fn kind(&self) -> OxStrKind {
-        // SAFETY: we have repr(usize) on OxStrKind ensure the variant numbers are the same
-        unsafe { transmute(self.len >> KIND_SHIFT) }
+    const fn is_owned(&self) -> bool {
+        self.len & OWNED_FLAG != 0
     }
 
     #[inline]
-    fn is_owned_and_unique(&self) -> bool {
-        // SAFETY: the caller ensured the pointer targets the reference counter
-        self.kind() == OxStrKind::Owned
-            && unsafe { self.owned_counter().load(Ordering::Relaxed) == 1 }
+    fn is_owned_and_unique(&mut self) -> bool {
+        // SAFETY: only owned strings have a refcount.
+        if self.is_owned() && unsafe { self.owned_counter().load(Ordering::Relaxed) == 1 } {
+            // Synchronize with prior owners' releases before granting mutable access.
+            fence(Ordering::Acquire);
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -444,25 +419,21 @@ impl<'a> OxStr<'a> {
 
 #[inline]
 unsafe fn initialize_counter_and_capacity(data: NonNull<u8>, len: usize, capacity: usize) {
-    // SAFETY: we assume data has at least len + size_of::(AtomicUsize) + max(size_of(usize), align_of(AtomicUsize))
-    // capacity, preventing out of bound reads
+    // SAFETY: the caller reserves HEADER_SPACE writable bytes after the string.
+    // Split the capacity bytes around the aligned counter. Use raw copies because
+    // the destination bytes may be uninitialized.
     unsafe {
-        // We move after the data
-        let ptr = data.add(len);
-        // We compute the counter offset i.e. how many free bytes between the end of data and the first byte of the counter
+        let ptr = data.as_ptr().add(len);
         let counter_offset = ptr.align_offset(align_of::<AtomicUsize>());
-        // We fetch the capacity bytes
         let capacity = capacity.to_ne_bytes();
-        // We write the first part of capacity between the end of the data and the first byte of the counter i.e. counter_offset bytes
-        slice::from_raw_parts_mut(ptr.as_ptr(), counter_offset)
-            .copy_from_slice(&capacity[..counter_offset]);
-        // We write the counter after moving the ptr by the counter offset
-        let ptr = ptr.add(counter_offset);
-        ptr.cast::<AtomicUsize>().write(AtomicUsize::new(1));
-        // We write the last bytes of the capacity, we know we have at least size_of(counter) + size_of(capacity) so it's fine
-        let ptr = ptr.add(size_of::<AtomicUsize>());
-        slice::from_raw_parts_mut(ptr.as_ptr(), capacity.len() - counter_offset)
-            .copy_from_slice(&capacity[counter_offset..]);
+        let (before, after) = capacity.split_at(counter_offset);
+        ptr.copy_from_nonoverlapping(before.as_ptr(), before.len());
+        let counter = ptr.add(counter_offset).cast::<AtomicUsize>();
+        counter.write(AtomicUsize::new(1));
+        counter
+            .add(1)
+            .cast::<u8>()
+            .copy_from_nonoverlapping(after.as_ptr(), after.len());
     }
 }
 
@@ -475,7 +446,7 @@ impl Drop for OxStr<'_> {
     #[inline]
     #[track_caller]
     fn drop(&mut self) {
-        if self.kind() == OxStrKind::Owned {
+        if self.is_owned() {
             // SAFETY: we just checked it's the owned variant, we can call owned_counter
             // and then after doing proper ordering checks taken from Arc we can deallocate
             // using the same layout as alloc
@@ -498,7 +469,7 @@ impl Drop for OxStr<'_> {
 impl Clone for OxStr<'_> {
     #[inline]
     fn clone(&self) -> Self {
-        if self.kind() == OxStrKind::Owned {
+        if self.is_owned() {
             // SAFETY: we just checked it's the owned variant, we can call owned_counter
             let count = unsafe {
                 self.owned_counter().fetch_add(1, Ordering::Relaxed) // Arc is also using relaxed, I guess it's fine
@@ -671,13 +642,9 @@ impl<'a> From<&'a OxStr<'a>> for &'a str {
 impl From<String> for OxStr<'_> {
     #[inline]
     fn from(value: String) -> Self {
-        let len = value.len();
         let mut value = value.into_bytes();
-        #[expect(clippy::expect_used)]
-        let expected_capacity = len.checked_add(HEADER_SPACE).expect("capacity overflow");
-        if expected_capacity > value.capacity() {
-            value.reserve_exact(expected_capacity - len);
-        }
+        let len = value.len();
+        value.reserve_exact(HEADER_SPACE);
         // SAFETY: Vec pointers are non-null, and the buffer now has room for an
         // aligned header after the string bytes. The length remains unchanged.
         let data = unsafe {
@@ -696,11 +663,10 @@ impl From<String> for OxStr<'_> {
 
 impl From<OxStr<'_>> for String {
     #[inline]
-    fn from(value: OxStr<'_>) -> Self {
+    fn from(mut value: OxStr<'_>) -> Self {
         if !value.is_owned_and_unique() {
             return value.as_str().to_owned();
         }
-        fence(Ordering::Acquire); // We add a fence make make sure concurrent reads are before the possible mutations after this method call
         let value = ManuallyDrop::new(value);
         // SAFETY: unique ownership transfers the entire allocation to String.
         // All buffers use byte alignment.
@@ -721,12 +687,11 @@ impl<'a> From<Cow<'a, str>> for OxStr<'a> {
 impl<'a> From<OxStr<'a>> for Cow<'a, str> {
     #[inline]
     fn from(value: OxStr<'a>) -> Self {
-        match value.kind() {
-            OxStrKind::Borrowed => {
-                // SAFETY: This is a borrowed string, it's lifetime is 'a
-                unsafe { Cow::Borrowed(value.borrowed_str()) }
-            }
-            OxStrKind::Owned => Cow::Owned(value.into()),
+        if value.is_owned() {
+            Cow::Owned(value.into())
+        } else {
+            // SAFETY: The borrowed string has lifetime 'a.
+            unsafe { Cow::Borrowed(value.borrowed_str()) }
         }
     }
 }
@@ -768,14 +733,6 @@ impl<'de> Deserialize<'de> for OxStr<'_> {
 
         deserializer.deserialize_str(StrVisitor)
     }
-}
-
-#[derive(Eq, PartialEq)]
-#[repr(usize)]
-enum OxStrKind {
-    #[expect(unused)]
-    Borrowed = 0,
-    Owned = 1,
 }
 
 /// Error raised when an allocation fails
@@ -827,8 +784,6 @@ impl From<ReserveError> for io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_pointer_width = "32")]
-    use core::hint::black_box;
 
     #[test]
     fn owned_clone() {
