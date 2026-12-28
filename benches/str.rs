@@ -39,6 +39,13 @@ fn bench_oxstr_from_string(c: &mut Criterion) {
             BatchSize::SmallInput,
         )
     });
+    c.bench_function("inlined OxStr.from String", |b| {
+        b.iter_batched(
+            || black_box("example".to_string()),
+            |str| black_box(OxStr::from(black_box(str))),
+            BatchSize::SmallInput,
+        )
+    });
 }
 
 fn bench_oxstr_from_string_with_spare_capacity(c: &mut Criterion) {

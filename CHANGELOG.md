@@ -1,3 +1,12 @@
+## [Unreleased]
+
+### Changed
+
+- Always store strings of up to 15 bytes (7 on 32-bit targets) inline. These strings
+  support `get_mut()` even after cloning, convert to `Cow::Owned`, and release incoming
+  `String` buffers.
+- Limit heap strings to 2^62 − 1 bytes on 64-bit targets and 2^30 − 1 bytes on 32-bit targets.
+
 ## [0.2.0] - 2026-10-09
 
 ### Added
